@@ -1,0 +1,5 @@
+# Downloaded at run time: Morse bundle and attestation pins (see fetch-assets.mjs, update-pins.mjs)
+tm/
+# Session tokens and request dumps never go into git
+*.jwt
+dump/
