@@ -1,0 +1,16 @@
+globalThis.document = { querySelector: () => null, createElement: () => ({ setAttribute() {}, appendChild() {} }), head: { appendChild() {} }, body: { appendChild() {} }, addEventListener() {}, removeEventListener() {} };
+globalThis.window = globalThis;
+globalThis.location = { href: 'https://trymorse.ai/', origin: 'https://trymorse.ai', pathname: '/chat' };
+globalThis.navigator = { userAgent: 'Mozilla/5.0', language: 'ko' };
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k), clear: () => store.clear() };
+globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.customElements = { define() {}, get: () => undefined };
+globalThis.document.getElementsByTagName = () => [];
+globalThis.document.querySelectorAll = () => [];
+globalThis.document.createElement = (tag) => ({ tagName: String(tag).toUpperCase(), rel: '', href: '', setAttribute() {}, getAttribute: () => null, addEventListener() {}, removeEventListener() {}, appendChild() {}, style: {}, dataset: {} });
+globalThis.document.head = { appendChild() {} };
+globalThis.document.body = { appendChild() {} };
+globalThis.document.documentElement = { dataset: {}, style: {} };
+globalThis.document.addEventListener = () => {};
+globalThis.document.removeEventListener = () => {};
