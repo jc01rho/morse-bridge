@@ -3,13 +3,34 @@
 // client-side tool loop, running the app's own tool code (tools-*.js) for tool calls.
 //
 // Usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]
-// Env:   DUMP_DIR=<dir>  writes each request body as req-<n>.json (for comparing with the browser)
-// Needs the bundle files from `bun fetch-assets.mjs` in ./tm/assets.
+// Env:   DUMP_DIR=<dir>         writes each request body as req-<n>.json (for comparing with the browser)
+//        MORSE_TIMEOUT_MS=<ms>  deadline for one completion request (default 300000)
+// Needs the bundle files from `bun fetch-assets.mjs` in ./tm/assets; they are re-verified at start.
 import './globs.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { verifyAssets } from './assets.mjs';
+import { readChatStream } from './sse.mjs';
 
-const ASSETS = new URL('./tm/assets', import.meta.url).pathname;
-const HERE = new URL('.', import.meta.url).pathname;
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const ASSETS = join(HERE, 'tm', 'assets');
+const MAX_REQUESTS = 8;
+const REQUEST_TIMEOUT_MS = Number(process.env.MORSE_TIMEOUT_MS) || 300_000;
+
+const prompt = process.argv[2];
+const model = process.argv[3] ?? 'deepseek-v4.1-flash-1017';
+if (!prompt || !process.env.TM_TOKEN) {
+  console.error('usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]');
+  process.exit(2);
+}
+
+const problems = await verifyAssets(ASSETS, JSON.parse(readFileSync(join(HERE, 'assets.json'), 'utf8')));
+if (problems.length) {
+  console.error(`bundle files are missing or changed (run: bun fetch-assets.mjs)\n${problems.slice(0, 5).join('\n')}`);
+  process.exit(2);
+}
+const load = (name) => import(pathToFileURL(join(ASSETS, name)).href);
 
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 
@@ -22,14 +43,7 @@ globalThis.fetch = (input, init) => {
   return realFetch(input, init);
 };
 
-const prompt = process.argv[2];
-const model = process.argv[3] ?? 'deepseek-v4.1-flash-1017';
-if (!prompt || !process.env.TM_TOKEN) {
-  console.error('usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]');
-  process.exit(2);
-}
-
-const tp = await import(`${ASSETS}/proxy-transport-BxSey9Z7.js`);
+const tp = await load('proxy-transport-BxSey9Z7.js');
 tp.n();
 const api = tp.t(
   { get: async () => process.env.TM_TOKEN, refresh: async () => null, stepUp: async () => null },
@@ -38,57 +52,33 @@ const api = tp.t(
 );
 
 // Tool lookups (photon, MET Norway, ...) go through the signed-in session, as in the browser.
-const client = await import(`${ASSETS}/client-D_nQSkyS.js`);
+const client = await load('client-D_nQSkyS.js');
 client.Xl();
 client.Ql({ ended: false, user: { kind: 'user', id: 'me' }, request: (p, init) => api(p, init), onEnd() {}, peek: () => process.env.TM_TOKEN });
-const toolsMod = await import(`${ASSETS}/tools-BEQBdyLL.js`);
+const toolsMod = await load('tools-BEQBdyLL.js');
 toolsMod.f();
 const registry = toolsMod.r;
 // The browser account has web search on; tool lookups check this setting.
 const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true : undefined) };
 
-const system = readFileSync(`${HERE}browser-system.txt`, 'utf8').replace('{{TODAY}}', new Date().toDateString());
-const tools = JSON.parse(readFileSync(`${HERE}browser-tools.json`, 'utf8'));
+const system = readFileSync(join(HERE, 'browser-system.txt'), 'utf8').replace('{{TODAY}}', new Date().toDateString());
+const tools = JSON.parse(readFileSync(join(HERE, 'browser-tools.json'), 'utf8'));
 const messages = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
+if (process.env.DUMP_DIR) mkdirSync(process.env.DUMP_DIR, { recursive: true, mode: 0o700 });
 
 async function send(n) {
   // Same key order and options as the browser request body.
   const body = { model, messages, tools, stream: true, stream_options: { include_usage: true }, reasoning_effort: 'low', carry_reasoning: true };
   const json = JSON.stringify(body);
-  if (process.env.DUMP_DIR) writeFileSync(`${process.env.DUMP_DIR}/req-${n}.json`, json);
+  if (process.env.DUMP_DIR) writeFileSync(join(process.env.DUMP_DIR, `req-${n}.json`), json, { mode: 0o600 });
   const res = await api('/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Surface': 'chat', 'X-Turn-Id': crypto.randomUUID() },
     body: json,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 500)}`);
-  let content = '';
-  const calls = [];
-  let buf = '';
-  const dec = new TextDecoder();
-  for await (const chunk of res.body) {
-    buf += dec.decode(chunk, { stream: true });
-    let i;
-    while ((i = buf.indexOf('\n\n')) >= 0) {
-      const ev = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      for (const line of ev.split('\n')) {
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
-        const delta = JSON.parse(data).choices?.[0]?.delta;
-        if (!delta) continue;
-        if (delta.content) content += delta.content;
-        for (const tc of delta.tool_calls ?? []) {
-          const c = (calls[tc.index] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
-          if (tc.id) c.id = tc.id;
-          if (tc.function?.name) c.function.name += tc.function.name;
-          if (tc.function?.arguments) c.function.arguments += tc.function.arguments;
-        }
-      }
-    }
-  }
-  return { content, calls: calls.filter(Boolean), funding: res.headers.get('x-funding') };
+  return { ...(await readChatStream(res.body)), funding: res.headers.get('x-funding') };
 }
 
 async function runTool(call) {
@@ -99,30 +89,32 @@ async function runTool(call) {
     const parsed = t.parse(JSON.parse(call.function.arguments || '{}'));
     if (!parsed.success) return `Invalid arguments: ${parsed.error?.message ?? 'parse failed'}`;
     const res = await parsed.run({ signal: AbortSignal.timeout(60_000), sent: new Set(), db });
-    return res.output;
+    return typeof res.output === 'string' ? res.output : JSON.stringify(res.output ?? '');
   } catch (e) {
     return `Error: ${e?.message ?? String(e)}`;
   }
 }
 
 try {
-  for (let n = 1; n <= 8; n++) {
+  for (let n = 1; n <= MAX_REQUESTS; n++) {
     const r = await send(n);
-    console.error(`[request ${n}] funding=${r.funding} tool_calls=${r.calls.map((c) => c.function.name).join(',') || '-'}`);
+    console.error(`[request ${n}] funding=${r.funding} finish=${r.finish ?? '-'} tool_calls=${r.calls.map((c) => c.function.name).join(',') || '-'}`);
     if (r.calls.length === 0) {
+      if (!r.content) throw new Error(`empty reply (finish_reason=${r.finish ?? 'none'})`);
       console.log(r.content);
       process.exit(0);
     }
+    if (n === MAX_REQUESTS) throw new Error(`request ${n} still asked for tools; stopping without running them`);
     messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.calls });
     for (const call of r.calls) {
       const output = await runTool(call);
-      console.error(`[tool ${call.function.name}] ${call.function.arguments} -> ${String(output).slice(0, 120).replace(/\n/g, ' ')}`);
+      console.error(`[tool ${call.function.name}] ${call.function.arguments.slice(0, 80)} -> ${output.slice(0, 120).replace(/\n/g, ' ')}`);
       messages.push({ role: 'tool', tool_call_id: call.id, content: output });
     }
   }
-  console.error('stopped after 8 requests without a final answer');
 } catch (e) {
-  // Server errors arrive as the app's ApiError with a code and a message (e.g. daily_limit_reached).
-  console.error(e?.code ? `${e.code} (HTTP ${e.status}): ${e.said ?? ''}` : e);
+  // Server errors arrive as the app's ApiError: a string code with a numeric HTTP status.
+  const apiError = typeof e?.code === 'string' && typeof e?.status === 'number';
+  console.error(apiError ? `${e.code} (HTTP ${e.status}): ${e.said ?? ''}` : e?.message ?? e);
 }
 process.exit(1);

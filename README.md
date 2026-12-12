@@ -9,43 +9,57 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
 | 파일 | 내용 |
 |---|---|
 | `morse-chat.mjs` | 프롬프트 하나를 보내고, 모델이 부른 도구를 실행해 최종 답을 출력합니다 |
+| `sse.mjs` | 응답 스트림(SSE)에서 본문과 도구 호출을 조립합니다 |
+| `assets.mjs` | 번들 파일의 sha256 검증 |
 | `globs.mjs` | 번들이 기대하는 브라우저 전역(document, localStorage 등)의 최소 대체물 |
 | `browser-system.txt`, `browser-tools.json` | 브라우저가 보낸 평문 본문에서 잡은 시스템 프롬프트와 도구 정의 (날짜 줄만 `{{TODAY}}`) |
 | `assets.json` | 필요한 번들 파일 415개의 이름과 sha256 |
 | `fetch-assets.mjs` | `assets.json`의 파일을 trymorse.ai에서 받아 해시를 확인하고 `tm/assets/`에 둡니다 |
 | `get-jwt.aside.js` | trymorse.ai에 로그인된 Aside 브라우저 프로필에서 15분짜리 JWT를 꺼냅니다 |
 
-번들(`tm/`)과 토큰은 저장소에 넣지 않습니다.
+번들(`tm/`)과 토큰은 저장소에 넣지 않습니다(`.gitignore`).
 
 ## 실행
 
-1. 번들 받기 (처음 한 번, 이미 있는 파일은 건너뜀)
+1. 번들 받기 (처음 한 번). 파일은 `.part`로 받아 해시가 맞을 때만 제자리로 옮기고, 이미 맞는 파일은 건너뜁니다.
+   `morse-chat.mjs`도 시작할 때 모든 파일의 해시를 다시 확인하고, 다르면 실행하지 않습니다.
 
    ```bash
    bun fetch-assets.mjs
    ```
 
-2. JWT 받기: trymorse.ai에 로그인된 Aside 프로필에 스크립트를 stdin으로 넘깁니다. 토큰은 15분 뒤 만료됩니다.
-   Aside가 다른 장비에 있으면 ssh로 넘깁니다.
+2. JWT를 받아 파일에 쓰지 않고 바로 환경 변수로 넘겨 보냅니다. JWT는 15분 뒤 만료됩니다.
+   trymorse.ai에 로그인된 Aside 프로필에 `get-jwt.aside.js`를 stdin으로 넘기고, Aside가 다른 장비에 있으면 ssh로 넘깁니다.
 
    ```bash
-   ssh <Aside 장비> "aside repl --account u0 --profile <프로필ID>" < get-jwt.aside.js | grep -a -o 'JWT:eyJ[A-Za-z0-9._-]*' | cut -c5- > /tmp/tm-jwt.txt
+   TM_TOKEN=$(ssh <Aside 장비> "aside repl --account u0 --profile <프로필ID>" < get-jwt.aside.js \
+     | grep -a -o 'JWT:eyJ[A-Za-z0-9._-]*' | cut -c5-) \
+     bun morse-chat.mjs "지금 서울 마포구 상암동의 현재 날씨와 기온을 알려줘."
    ```
 
-3. 보내기 (모델 기본값 `deepseek-v4.1-flash-1017`)
-
-   ```bash
-   TM_TOKEN=$(cat /tmp/tm-jwt.txt) bun morse-chat.mjs "지금 서울 마포구 상암동의 현재 날씨와 기온을 알려줘."
-   ```
-
+   모델 기본값은 `deepseek-v4.1-flash-1017`이고, 두 번째 인자로 바꿉니다.
    진행 상황(요청 번호, `x-funding`, 도구 호출)은 stderr로, 최종 답은 stdout으로 나옵니다.
-   `DUMP_DIR=<디렉터리>`를 주면 요청마다 평문 본문을 `req-<n>.json`으로 저장합니다.
+   `DUMP_DIR=<디렉터리>`를 주면 요청마다 평문 본문을 `req-<n>.json`으로 저장합니다(파일 권한 0600).
+   `MORSE_TIMEOUT_MS`로 요청 한 건의 제한 시간을 바꿉니다(기본 5분).
 
-## 브라우저와 같은지 확인한 방법
+## 테스트
 
-브라우저 새 채팅에서 같은 질문을 보낼 때 봉인 직전의 평문 본문을 잡아, `DUMP_DIR`로 저장한 첫 요청과 비교했습니다.
-두 본문은 바이트 단위로 같았습니다. 도구 결과를 붙인 두 번째 요청은 구조와 옵션이 같고,
-모델이 매번 다르게 고르는 도구 인자와 호출 ID만 다릅니다.
+```bash
+bun test
+```
+
+응답 스트림 조립(청크 경계, CRLF, 닫히지 않은 마지막 이벤트, 도구 호출 조각, 잘못된 이벤트, 오류 이벤트)과
+번들 해시 검증을 확인합니다. 서버나 자격 증명은 필요 없습니다.
+
+## 브라우저와 같은지 확인한 범위
+
+- 확인함: 브라우저 새 채팅에서 같은 질문을 보낼 때 봉인 직전의 평문 본문을 잡아, `DUMP_DIR`로 저장한 첫 요청과 비교했습니다.
+  두 본문은 바이트 단위로 같았습니다. 도구 결과를 붙인 두 번째 요청은 구조와 옵션이 같고,
+  모델이 매번 다르게 고르는 도구 인자와 호출 ID만 다릅니다.
+- 도구 실행은 `get_weather`와 `get_time`만 실제로 돌려 확인했습니다. 나머지 17개 도구는 정의는 보내지만 실행은 확인하지 못했습니다.
+  특히 이 클라이언트에는 브라우저의 기기 내 채팅 저장소, 첨부 파일, 화면 표시(아티팩트) 경로가 없어서
+  `search_chats`, `run_python`이 만드는 파일·그림, `publish_page`, `show_widget` 같은 도구는 브라우저와 같게 동작한다고 볼 수 없습니다.
+  모델이 이런 도구를 부르면 오류 문구가 도구 결과로 전달됩니다.
 
 ## 알아 둘 점
 
