@@ -7,10 +7,11 @@
 //        MORSE_TIMEOUT_MS=<ms>  deadline for one completion request (default 300000)
 // Needs the bundle files from `bun fetch-assets.mjs` in ./tm/assets; they are re-verified at start.
 import './globs.mjs';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
+import { makeDumper, runChat } from './chat-loop.mjs';
 import { readChatStream } from './sse.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -64,13 +65,13 @@ const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true
 const system = readFileSync(join(HERE, 'browser-system.txt'), 'utf8').replace('{{TODAY}}', new Date().toDateString());
 const tools = JSON.parse(readFileSync(join(HERE, 'browser-tools.json'), 'utf8'));
 const messages = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
-if (process.env.DUMP_DIR) mkdirSync(process.env.DUMP_DIR, { recursive: true, mode: 0o700 });
+const dump = makeDumper(process.env.DUMP_DIR);
 
 async function send(n) {
   // Same key order and options as the browser request body.
   const body = { model, messages, tools, stream: true, stream_options: { include_usage: true }, reasoning_effort: 'low', carry_reasoning: true };
   const json = JSON.stringify(body);
-  if (process.env.DUMP_DIR) writeFileSync(join(process.env.DUMP_DIR, `req-${n}.json`), json, { mode: 0o600 });
+  dump(n, json);
   const res = await api('/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Surface': 'chat', 'X-Turn-Id': crypto.randomUUID() },
@@ -89,29 +90,15 @@ async function runTool(call) {
     const parsed = t.parse(JSON.parse(call.function.arguments || '{}'));
     if (!parsed.success) return `Invalid arguments: ${parsed.error?.message ?? 'parse failed'}`;
     const res = await parsed.run({ signal: AbortSignal.timeout(60_000), sent: new Set(), db });
-    return typeof res.output === 'string' ? res.output : JSON.stringify(res.output ?? '');
+    return res.output;
   } catch (e) {
     return `Error: ${e?.message ?? String(e)}`;
   }
 }
 
 try {
-  for (let n = 1; n <= MAX_REQUESTS; n++) {
-    const r = await send(n);
-    console.error(`[request ${n}] funding=${r.funding} finish=${r.finish ?? '-'} tool_calls=${r.calls.map((c) => c.function.name).join(',') || '-'}`);
-    if (r.calls.length === 0) {
-      if (!r.content) throw new Error(`empty reply (finish_reason=${r.finish ?? 'none'})`);
-      console.log(r.content);
-      process.exit(0);
-    }
-    if (n === MAX_REQUESTS) throw new Error(`request ${n} still asked for tools; stopping without running them`);
-    messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.calls });
-    for (const call of r.calls) {
-      const output = await runTool(call);
-      console.error(`[tool ${call.function.name}] ${call.function.arguments.slice(0, 80)} -> ${output.slice(0, 120).replace(/\n/g, ' ')}`);
-      messages.push({ role: 'tool', tool_call_id: call.id, content: output });
-    }
-  }
+  console.log(await runChat({ messages, send, runTool, maxRequests: MAX_REQUESTS, log: (line) => console.error(line) }));
+  process.exit(0);
 } catch (e) {
   // Server errors arrive as the app's ApiError: a string code with a numeric HTTP status.
   const apiError = typeof e?.code === 'string' && typeof e?.status === 'number';
