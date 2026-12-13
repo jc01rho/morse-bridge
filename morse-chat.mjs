@@ -1,6 +1,6 @@
 // Morse chat client in Bun that sends the same sealed requests as the trymorse.ai/chat browser app:
-// same system prompt, the same 19 tool definitions, the same request options, and the same
-// client-side tool loop, running the app's own tool code (tools-*.js) for tool calls.
+// same model/plan-aware system prompt and tool definitions, same request options, and the same
+// client-side tool loop, running the app's own sealing and tool code.
 //
 // Usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]
 // Env:   DUMP_DIR=<dir>         writes each request body as req-<n>.json (for comparing with the browser)
@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
 import { makeDumper, runChat } from './chat-loop.mjs';
+import { buildSystemPrompt, selectToolDefs } from './prompt.mjs';
 import { readChatStream } from './sse.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -62,8 +63,31 @@ const registry = toolsMod.r;
 // The browser account has web search on; tool lookups check this setting.
 const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true : undefined) };
 
-const system = readFileSync(join(HERE, 'browser-system.txt'), 'utf8').replace('{{TODAY}}', new Date().toDateString());
-const tools = JSON.parse(readFileSync(join(HERE, 'browser-tools.json'), 'utf8'));
+// The account's plan is read from its own account record, the way the app reads it.
+async function fetchAccount() {
+  const res = await realFetch('https://backend.trymorse.ai/v1/account', {
+    headers: { Authorization: `Bearer ${process.env.TM_TOKEN}`, Origin: 'https://trymorse.ai' },
+  });
+  if (!res.ok) throw new Error(`account request failed (${res.status})`);
+  return res.json();
+}
+
+// Display names come from the public model catalog, as the app's model menu shows them.
+async function fetchModelLabel(id) {
+  const res = await realFetch('https://inference.trymorse.ai/v1/models');
+  if (!res.ok) throw new Error(`model catalog request failed (${res.status})`);
+  const { data } = await res.json();
+  // Public IDs carry a provider prefix and the uncensored one is named "-abliterated" there.
+  const suffix = id.replace('-uncensored', '-abliterated');
+  const found = (data ?? []).find((m) => m.id === id || m.id.endsWith(`/${id}`) || m.id.endsWith(`/${suffix}`));
+  return found?.label ?? found?.name ?? id;
+}
+
+const account = await fetchAccount();
+const paid = account.plan?.kind !== 'free';
+const label = await fetchModelLabel(model);
+const system = buildSystemPrompt(readFileSync(join(HERE, 'browser-prompt-template.txt'), 'utf8'), { label, paid });
+const tools = selectToolDefs(toolsMod.C(registry), paid);
 const messages = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
 const dump = makeDumper(process.env.DUMP_DIR);
 
