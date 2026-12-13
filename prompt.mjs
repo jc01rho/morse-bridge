@@ -32,27 +32,44 @@ export function toolNamesForPlan(paid) {
 }
 
 // Picks the definitions the app would send, in the app's order, from the bundle registry.
-// `defs` is the app's own output (tools.C(reg)); unknown names are dropped instead of sent.
+// A missing wanted tool is an error: bundle drift must fail loudly, not silently change the request.
 export function selectToolDefs(defs, paid) {
+  const byName = new Map();
+  for (const d of defs ?? []) {
+    const name = d?.function?.name;
+    if (typeof name === 'string' && !byName.has(name)) byName.set(name, d);
+  }
   const wanted = toolNamesForPlan(paid);
-  return wanted
-    .map((name) => defs.find((d) => d.function?.name === name))
-    .filter(Boolean);
+  const missing = wanted.filter((name) => !byName.has(name));
+  if (missing.length) throw new Error(`bundle is missing tool definitions: ${missing.join(', ')} (run: bun fetch-assets.mjs)`);
+  return wanted.map((name) => byName.get(name));
+}
+
+const MAX_LABEL_LEN = 80;
+
+// A label is display text from a catalog; anything odd (empty, huge, placeholder-like, multi-line)
+// falls back to the model id so it cannot inject or re-trigger template slots.
+export function usableLabel(label, fallback) {
+  if (typeof label !== 'string') return fallback;
+  const t = label.trim();
+  if (!t || t.length > MAX_LABEL_LEN) return fallback;
+  if (/[\r\n]/.test(t) || t.includes('{{')) return fallback;
+  return t;
 }
 
 // Rebuilds the system prompt for one model/plan from the captured template.
 // {{MODEL}} is the model's display name, {{TODAY}} the date line the app stamps,
 // {{MEMORY_LINES}} the paid-only block right after the tool_choice line of "# Using tools",
 // and {{PRO_PLUGINS}} is ", on Pro or above" on the free plan only.
+// Substitution is single-pass: inserted text is never rescanned for placeholders.
 export function buildSystemPrompt(template, { label, paid, today = new Date().toDateString() }) {
-  let out = template.split('{{MODEL}}').join(label);
-  out = out.split('{{TODAY}}').join(today);
-  if (paid) {
-    out = out.replace('{{MEMORY_LINES}}', MEMORY_PROMPT_LINES.join('\n'));
-    out = out.replace('{{PRO_PLUGINS}}', '');
-  } else {
-    out = out.replace('{{MEMORY_LINES}}\n', '');
-    out = out.replace('{{PRO_PLUGINS}}', ', on Pro or above');
-  }
-  return out;
+  const values = {
+    '{{MODEL}}': label,
+    '{{TODAY}}': today,
+    '{{MEMORY_LINES}}': paid ? MEMORY_PROMPT_LINES.join('\n') : null,
+    '{{PRO_PLUGINS}}': paid ? '' : ', on Pro or above',
+  };
+  // On the free plan the memory block's whole line (placeholder plus its newline) is dropped.
+  const src = paid ? template : template.replace('{{MEMORY_LINES}}\n', '');
+  return src.replace(/\{\{[A-Z_]+\}\}/g, (m) => values[m] ?? m);
 }

@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
 import { makeDumper, runChat } from './chat-loop.mjs';
-import { buildSystemPrompt, selectToolDefs } from './prompt.mjs';
+import { isPaidPlan, modelLabelOrFallback, planKindOf } from './plan.mjs';
+import { buildSystemPrompt, selectToolDefs, usableLabel } from './prompt.mjs';
 import { readChatStream } from './sse.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -64,28 +65,37 @@ const registry = toolsMod.r;
 const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true : undefined) };
 
 // The account's plan is read from its own account record, the way the app reads it.
-async function fetchAccount() {
-  const res = await realFetch('https://backend.trymorse.ai/v1/account', {
-    headers: { Authorization: `Bearer ${process.env.TM_TOKEN}`, Origin: 'https://trymorse.ai' },
-  });
-  if (!res.ok) throw new Error(`account request failed (${res.status})`);
+const PREFLIGHT_TIMEOUT_MS = 30_000;
+
+async function readJsonWithTimeout(res) {
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
   return res.json();
+}
+
+async function fetchAccount(token) {
+  const res = await realFetch('https://backend.trymorse.ai/v1/account', {
+    headers: { Authorization: `Bearer ${token}`, Origin: 'https://trymorse.ai' },
+    signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS),
+  });
+  return readJsonWithTimeout(res);
 }
 
 // Display names come from the public model catalog, as the app's model menu shows them.
 async function fetchModelLabel(id) {
-  const res = await realFetch('https://inference.trymorse.ai/v1/models');
-  if (!res.ok) throw new Error(`model catalog request failed (${res.status})`);
-  const { data } = await res.json();
-  // Public IDs carry a provider prefix and the uncensored one is named "-abliterated" there.
-  const suffix = id.replace('-uncensored', '-abliterated');
-  const found = (data ?? []).find((m) => m.id === id || m.id.endsWith(`/${id}`) || m.id.endsWith(`/${suffix}`));
-  return found?.label ?? found?.name ?? id;
+  try {
+    const res = await realFetch('https://inference.trymorse.ai/v1/models', { signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS) });
+    const { data } = await readJsonWithTimeout(res);
+    return modelLabelOrFallback(data, id);
+  } catch (e) {
+    // A label is display text only; never let a catalog hiccup stop the chat.
+    console.error(`model catalog unavailable (${e?.message ?? e}); using the model id as its name`);
+    return id;
+  }
 }
 
-const account = await fetchAccount();
-const paid = account.plan?.kind !== 'free';
-const label = await fetchModelLabel(model);
+const account = await fetchAccount(process.env.TM_TOKEN);
+const paid = isPaidPlan(planKindOf(account));
+const label = usableLabel(await fetchModelLabel(model), model);
 const system = buildSystemPrompt(readFileSync(join(HERE, 'browser-prompt-template.txt'), 'utf8'), { label, paid });
 const tools = selectToolDefs(toolsMod.C(registry), paid);
 const messages = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
