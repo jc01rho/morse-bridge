@@ -17,6 +17,7 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
 | `assets.json` | 필요한 번들 파일 415개의 이름과 sha256 |
 | `fetch-assets.mjs` | `assets.json`의 파일을 trymorse.ai에서 받아 해시를 확인하고 `tm/assets/`에 둡니다 |
 | `get-jwt.aside.js` | trymorse.ai에 로그인된 Aside 브라우저 프로필에서 15분짜리 JWT를 꺼냅니다 |
+| `context-probe.mjs` | 크기별 입력을 보내 모델이 받는 최대 입력(prompt_tokens)과 거절 사유를 한 줄씩 출력합니다 |
 
 번들(`tm/`)과 토큰은 저장소에 넣지 않습니다(`.gitignore`).
 

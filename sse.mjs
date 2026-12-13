@@ -4,6 +4,7 @@ export async function readChatStream(body) {
   let content = '';
   let finish;
   const calls = [];
+  let usage = null;
 
   const handle = (event) => {
     for (const line of event.split(/\r?\n/)) {
@@ -17,6 +18,7 @@ export async function readChatStream(body) {
         throw new Error(`malformed stream event: ${data.slice(0, 120)}`);
       }
       if (json.error) throw new Error(`stream error: ${JSON.stringify(json.error).slice(0, 300)}`);
+      if (json.usage) usage = json.usage;
       const choice = json.choices?.[0];
       if (choice?.finish_reason) finish = choice.finish_reason;
       const delta = choice?.delta;
@@ -40,5 +42,5 @@ export async function readChatStream(body) {
   }
   buf += dec.decode();
   if (buf.trim()) handle(buf);
-  return { content, calls: calls.filter(Boolean), finish };
+  return { content, calls: calls.filter(Boolean), finish, usage };
 }
