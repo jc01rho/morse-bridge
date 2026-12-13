@@ -1,6 +1,6 @@
 // Morse chat client in Bun that sends the same sealed requests as the trymorse.ai/chat browser app:
-// same system prompt, the same 19 tool definitions, the same request options, and the same
-// client-side tool loop, running the app's own tool code (tools-*.js) for tool calls.
+// same model/plan-aware system prompt and tool definitions, same request options, and the same
+// client-side tool loop, running the app's own sealing and tool code.
 //
 // Usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]
 // Env:   DUMP_DIR=<dir>         writes each request body as req-<n>.json (for comparing with the browser)
@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
 import { makeDumper, runChat } from './chat-loop.mjs';
+import { isPaidPlan, modelLabelOrFallback, planKindOf } from './plan.mjs';
+import { buildSystemPrompt, selectToolDefs, usableLabel } from './prompt.mjs';
 import { readChatStream } from './sse.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -62,8 +64,40 @@ const registry = toolsMod.r;
 // The browser account has web search on; tool lookups check this setting.
 const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true : undefined) };
 
-const system = readFileSync(join(HERE, 'browser-system.txt'), 'utf8').replace('{{TODAY}}', new Date().toDateString());
-const tools = JSON.parse(readFileSync(join(HERE, 'browser-tools.json'), 'utf8'));
+// The account's plan is read from its own account record, the way the app reads it.
+const PREFLIGHT_TIMEOUT_MS = 30_000;
+
+async function readJsonWithTimeout(res) {
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
+async function fetchAccount(token) {
+  const res = await realFetch('https://backend.trymorse.ai/v1/account', {
+    headers: { Authorization: `Bearer ${token}`, Origin: 'https://trymorse.ai' },
+    signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS),
+  });
+  return readJsonWithTimeout(res);
+}
+
+// Display names come from the public model catalog, as the app's model menu shows them.
+async function fetchModelLabel(id) {
+  try {
+    const res = await realFetch('https://inference.trymorse.ai/v1/models', { signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS) });
+    const { data } = await readJsonWithTimeout(res);
+    return modelLabelOrFallback(data, id);
+  } catch (e) {
+    // A label is display text only; never let a catalog hiccup stop the chat.
+    console.error(`model catalog unavailable (${e?.message ?? e}); using the model id as its name`);
+    return id;
+  }
+}
+
+const account = await fetchAccount(process.env.TM_TOKEN);
+const paid = isPaidPlan(planKindOf(account));
+const label = usableLabel(await fetchModelLabel(model), model);
+const system = buildSystemPrompt(readFileSync(join(HERE, 'browser-prompt-template.txt'), 'utf8'), { label, paid });
+const tools = selectToolDefs(toolsMod.C(registry), paid);
 const messages = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
 const dump = makeDumper(process.env.DUMP_DIR);
 
