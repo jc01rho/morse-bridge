@@ -50,15 +50,20 @@ test('selectToolDefs throws naming the missing tools instead of dropping them', 
   expect(() => selectToolDefs(partial, true)).toThrow('get_weather, save_memory, forget_memory');
 });
 
-test('planKindOf fails closed on a missing or malformed plan', () => {
+test('planKindOf fails closed on a missing, malformed or unknown plan', () => {
   expect(planKindOf({ plan: { kind: 'pro' } })).toBe('pro');
   expect(planKindOf({ plan: { kind: 'free' } })).toBe('free');
-  for (const bad of [{}, { plan: {} }, { plan: { kind: '' } }, { plan: { kind: 7 } }, null, undefined]) {
-    expect(() => planKindOf(bad)).toThrow('no plan kind');
+  expect(planKindOf({ plan: { kind: 'max' } })).toBe('max');
+  for (const bad of [{}, { plan: {} }, { plan: { kind: '' } }, { plan: { kind: 7 } }, null, undefined,
+    { plan: { kind: 'Free' } }, { plan: { kind: 'PRO' } }, { plan: { kind: ' pro' } }, { plan: { kind: 'pro ' } },
+    { plan: { kind: 'enterprise' } }, { plan: { kind: 'trial' } }]) {
+    expect(() => planKindOf(bad)).toThrow('unknown plan kind');
   }
   expect(isPaidPlan('free')).toBe(false);
   expect(isPaidPlan('pro')).toBe(true);
   expect(isPaidPlan('max')).toBe(true);
+  expect(isPaidPlan('Free')).toBe(false);
+  expect(isPaidPlan('enterprise')).toBe(false);
 });
 
 test('findModelLabel prefers an exact id, then a unique suffix', () => {

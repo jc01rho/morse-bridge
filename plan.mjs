@@ -1,14 +1,18 @@
 // The account's plan decides which tools and prompt lines the app offers in a chat.
-// Only an explicitly paid kind counts as paid; missing or unknown kinds are an error, so a
+// Only known kinds are accepted (the catalog's free/pro/max); anything else is an error, so a
 // shape change upstream fails loudly instead of silently sending the Pro variant.
+const KNOWN_PLAN_KINDS = new Set(['free', 'pro', 'max']);
+
 export function planKindOf(account) {
   const kind = account?.plan?.kind;
-  if (typeof kind !== 'string' || kind.length === 0) throw new Error('account response has no plan kind');
+  if (typeof kind !== 'string' || !KNOWN_PLAN_KINDS.has(kind)) {
+    throw new Error(`account response has an unknown plan kind: ${JSON.stringify(kind)}`);
+  }
   return kind;
 }
 
 export function isPaidPlan(kind) {
-  return kind !== 'free';
+  return kind === 'pro' || kind === 'max';
 }
 
 // Finds a model's display label in the public catalog. Exact id wins; a provider/index suffix
