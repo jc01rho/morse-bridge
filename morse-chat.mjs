@@ -26,7 +26,7 @@ const model = process.argv[3] ?? 'deepseek-v4.1-flash-1017';
 const refreshCmd = process.env.TM_REFRESH_CMD;
 if (!prompt || (!process.env.TM_TOKEN && !refreshCmd)) {
   console.error('usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]');
-  console.error('   or: TM_REFRESH_CMD="refresh-jwt.aside.sh" bun morse-chat.mjs "<prompt>" [model]');
+  console.error('   or: TM_REFRESH_CMD="./refresh-jwt.aside.sh" bun morse-chat.mjs "<prompt>" [model]');
   process.exit(2);
 }
 
@@ -50,15 +50,19 @@ globalThis.fetch = (input, init) => {
 
 const tp = await load('proxy-transport-BxSey9Z7.js');
 tp.n();
+const num = (name) => (process.env[name] ? Number(process.env[name]) : undefined);
 const tokens = makeTokens({
   initial: process.env.TM_TOKEN,
-  refresh: refreshCmd ? () => runRefreshCommand(refreshCmd) : null,
+  refresh: refreshCmd ? () => runRefreshCommand(refreshCmd, num('TM_REFRESH_TIMEOUT_MS')) : null,
+  skewMs: num('TM_REFRESH_SKEW_MS'),
+  cooldownMs: num('TM_REFRESH_COOLDOWN_MS'),
 });
 const api = tp.t(
   { get: tokens.cached, refresh: tokens.fresh, stepUp: async () => null },
   'https://backend.trymorse.ai',
   { environment: 'prod' },
 );
+await tokens.cached();
 
 // Tool lookups (photon, MET Norway, ...) go through the signed-in session, as in the browser.
 const client = await load('client-D_nQSkyS.js');

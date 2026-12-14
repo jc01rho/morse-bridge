@@ -55,6 +55,10 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
    윈도우처럼 Aside가 `aside` 명령으로 안 잡히면 `ASIDE_REPL`에 aside.exe 전체 명령을 쓰고,
    같은 이유로 `ASIDE_HOST`를 쓰지 않고 그 장비에서 직접 돌리거나 ssh 래퍼로 감쌉니다(예는 `refresh-jwt.aside.sh` 안에 있습니다).
 
+   갱신 매니저 설정: `TM_REFRESH_SKEW_MS`(만료로 볼 여유, 기본 60초),
+   `TM_REFRESH_TIMEOUT_MS`(갱신 한 번 기간, 기본 60초), `TM_REFRESH_COOLDOWN_MS`(갱신 직후 401 연쇄 막기, 기본 5초)이다.
+   갱신이 기간을 넘기면 그 요청을 멈추고 실패로 드러냅니다(끝나지 않는 대기로 머무르지 않게).
+
    모델 기본값은 `deepseek-v4.1-flash-1017`이고, 두 번째 인자로 바꿉니다.
    쓸 수 있는 ID는 `/v1/models`가 돌려주는 값 그대로입니다. 비검열 계열은 이름에 `abliterated`·`uncensored`가 붙는데,
    목록의 ID와 표기가 다르므로 목록에서 고릅니다(예: `abliterated-model-large-flash`). 없는 ID를 주면 `model_not_found (HTTP 404)`입니다.

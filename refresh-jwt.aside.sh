@@ -15,6 +15,6 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 : "${ASIDE_REPL:?set ASIDE_REPL to the command that starts the Aside REPL}"
 
 if [ -n "${ASIDE_HOST:-}" ]; then
-  exec ssh -o BatchMode=yes -o ConnectTimeout=15 "$ASIDE_HOST" "$ASIDE_REPL" < "$here/get-jwt.aside.js"
+  exec ssh -o BatchMode=yes -o ConnectTimeout=15 -- "$ASIDE_HOST" "$ASIDE_REPL" < "$here/get-jwt.aside.js"
 fi
 exec sh -c "$ASIDE_REPL" < "$here/get-jwt.aside.js"

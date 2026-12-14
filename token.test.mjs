@@ -40,6 +40,14 @@ describe('runRefreshCommand', () => {
   test('reports the exit code and output when no token is printed', async () => {
     await expect(runRefreshCommand('echo "sign in first" >&2; exit 3')).rejects.toThrow(/exit 3.*sign in first/s);
   });
+
+  test('rejects a token printed by a failing command', async () => {
+    await expect(runRefreshCommand('echo JWT:eyJx.y.z; exit 1')).rejects.toThrow(/exit 1/s);
+  });
+
+  test('kills a renewal that outlives the timeout', async () => {
+    await expect(runRefreshCommand('sleep 30; echo JWT:eyJx.y.z', 150)).rejects.toThrow(/timed out/);
+  });
 });
 
 describe('makeTokens', () => {
@@ -78,6 +86,34 @@ describe('makeTokens', () => {
     expect(calls).toBe(1);
   });
 
+  test('answers 401s from in-flight requests with the token it just renewed', async () => {
+    let calls = 0;
+    const tokens = makeTokens({
+      initial: jwt({ exp: 1030 }),
+      refresh: async () => (calls++, 'new'),
+      now,
+      cooldownMs: 5_000,
+    });
+    await tokens.fresh();
+    expect(await tokens.fresh()).toBe('new');
+    expect(calls).toBe(1);
+  });
+
+  test('renews again once the cooldown has passed', async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    const tokens = makeTokens({
+      initial: jwt({ exp: 1030 }),
+      refresh: async () => (calls++, 'new' + calls),
+      now: () => clock,
+      cooldownMs: 5_000,
+    });
+    await tokens.fresh();
+    clock += 5_000;
+    expect(await tokens.fresh()).toBe('new2');
+    expect(calls).toBe(2);
+  });
+
   test('fresh renews even while the current token is valid', async () => {
     const tokens = makeTokens({ initial: jwt({ exp: 2000 }), refresh: async () => 'new', now });
     expect(await tokens.fresh()).toBe('new');
@@ -98,9 +134,24 @@ describe('makeTokens', () => {
     expect(await tokens.cached()).toBe('new');
   });
 
-  test('without a refresh command it keeps the token it has', async () => {
+  test('a renewal that throws synchronously does not stick', async () => {
+    let calls = 0;
+    const tokens = makeTokens({
+      initial: jwt({ exp: 1030 }),
+      refresh: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('sync boom');
+        return 'new';
+      },
+      now,
+    });
+    await expect(tokens.cached()).rejects.toThrow('sync boom');
+    expect(await tokens.cached()).toBe('new');
+  });
+
+  test('without a refresh command cached keeps the token and fresh asks the transport to log in', async () => {
     const tokens = makeTokens({ initial: 'only', now });
     expect(await tokens.cached()).toBe('only');
-    expect(await tokens.fresh()).toBe('only');
+    expect(await tokens.fresh()).toBeNull();
   });
 });

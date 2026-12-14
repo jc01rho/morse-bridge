@@ -7,11 +7,14 @@
 // The transport calls `refresh()` itself when the server answers 401, so a
 // token that expires mid-request is replaced and the request retried.
 //
-// Env: TM_REFRESH_CMD=<shell command>  renews the token; prints JWT:<token> on stdout.
-//      TM_REFRESH_SKEW_MS=<ms>         renew this long before expiry (default 60000).
+// Env: TM_REFRESH_CMD=<shell command>      renews the token; prints JWT:<token> on stdout.
+//      TM_REFRESH_SKEW_MS=<ms>             renew this long before expiry (default 60000).
+//      TM_REFRESH_TIMEOUT_MS=<ms>          limit for one renewal (default 60000).
+//      TM_REFRESH_COOLDOWN_MS=<ms>         after a renewal, ignore 401s this long (default 5000).
 
-const DEFAULT_SKEW_MS = 60_000;
-const JWT_PREFIX = 'JWT:';
+export const DEFAULT_SKEW_MS = 60_000;
+export const DEFAULT_TIMEOUT_MS = 60_000;
+export const DEFAULT_COOLDOWN_MS = 5_000;
 
 // Milliseconds since the epoch at which the token expires, or null when the
 // payload has no usable exp.
@@ -38,26 +41,57 @@ export function pickToken(output) {
   return bare.length ? bare.at(-1)[1] : null;
 }
 
-// Runs the refresh command and returns the token it prints.
-export async function runRefreshCommand(command) {
+// Runs the refresh command and returns the token it prints. A renewal that
+// outlives the timeout is killed and reported: a resident server must not hang
+// on a browser profile that stopped answering. The kill races the pipe reads,
+// because a killed shell can leave them open.
+export async function runRefreshCommand(command, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const proc = Bun.spawn(['sh', '-c', command], { stdout: 'pipe', stderr: 'pipe' });
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  const token = pickToken(out);
-  if (!token) {
-    const detail = (err.trim() || out.trim() || 'no output').slice(-400);
-    throw new Error(`token refresh failed (exit ${code}): ${detail}`);
+
+  const collected = (async () => {
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (code !== 0) {
+      const detail = (err.trim() || out.trim() || 'no output').slice(-400);
+      throw new Error(`token refresh failed (exit ${code}): ${detail}`);
+    }
+    const token = pickToken(out);
+    if (!token) {
+      const detail = (err.trim() || out.trim() || 'no output').slice(-400);
+      throw new Error(`token refresh printed no JWT: ${detail}`);
+    }
+    return token;
+  })();
+  collected.catch(() => {});
+
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      proc.kill('SIGKILL', true);
+      reject(new Error(`token refresh timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([collected, timeout]);
+  } finally {
+    clearTimeout(timer);
   }
-  return token;
 }
 
-// `initial` is the token from the environment; `refresh` renews it. Both `now`
-// and `refresh` are injectable for tests.
-export function makeTokens({ initial, refresh, now = Date.now, skewMs = DEFAULT_SKEW_MS }) {
+// `initial` is the token from the environment; `refresh` renews it. `now` and
+// `refresh` are injectable for tests.
+export function makeTokens({
+  initial,
+  refresh,
+  now = Date.now,
+  skewMs = DEFAULT_SKEW_MS,
+  cooldownMs = DEFAULT_COOLDOWN_MS,
+}) {
   let current = initial ?? null;
+  let renewedAt = -Infinity;
   let pending = null;
 
   const expiresSoon = () => {
@@ -65,19 +99,29 @@ export function makeTokens({ initial, refresh, now = Date.now, skewMs = DEFAULT_
     return exp === null || exp - now() <= skewMs;
   };
 
-  // Renews even when the current token still looks fine; concurrent callers
-  // share one renewal so the browser profile is not driven twice at once.
+  // Concurrent callers share one renewal, so a burst of 401s drives the browser
+  // profile once. Right after a renewal the token is new, so 401s from requests
+  // already in flight are answered with it instead of renewing again.
   const fresh = () => {
-    if (!refresh) return Promise.resolve(current);
-    pending ??= (async () => {
-      try {
-        const token = await refresh();
-        if (token) current = token;
-        return current;
-      } finally {
-        pending = null;
+    if (!refresh) return Promise.resolve(null);
+    if (cooldownMs > 0 && now() - renewedAt < cooldownMs) return Promise.resolve(current);
+    if (pending) return pending;
+    const clear = () => {
+      if (pending === attempt) pending = null;
+    };
+    const attempt = (async () => {
+      const token = await refresh();
+      if (token) {
+        current = token;
+        renewedAt = now();
       }
+      return current;
     })();
+    pending = attempt;
+    attempt.then(
+      () => clear(),
+      () => clear(),
+    );
     return pending;
   };
 

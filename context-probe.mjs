@@ -65,6 +65,7 @@ async function main() {
   const refreshCmd = process.env.TM_REFRESH_CMD;
   if (!process.env.TM_TOKEN && !refreshCmd) {
     console.error('usage: TM_TOKEN=<jwt> bun context-probe.mjs [model] [sizes e.g. 4000,1000000]');
+    console.error('   or: TM_REFRESH_CMD="./refresh-jwt.aside.sh" bun context-probe.mjs [model] [sizes]');
     process.exit(2);
   }
 
@@ -84,15 +85,19 @@ async function main() {
 
   const tp = await import(pathToFileURL(join(ASSETS, 'proxy-transport-BxSey9Z7.js')).href);
   tp.n();
+  const num = (name) => (process.env[name] ? Number(process.env[name]) : undefined);
   const tokens = makeTokens({
     initial: process.env.TM_TOKEN,
-    refresh: refreshCmd ? () => runRefreshCommand(refreshCmd) : null,
+    refresh: refreshCmd ? () => runRefreshCommand(refreshCmd, num('TM_REFRESH_TIMEOUT_MS')) : null,
+    skewMs: num('TM_REFRESH_SKEW_MS'),
+    cooldownMs: num('TM_REFRESH_COOLDOWN_MS'),
   });
   const api = tp.t(
     { get: tokens.cached, refresh: tokens.fresh, stepUp: async () => null },
     'https://backend.trymorse.ai',
     { environment: 'prod' },
   );
+  await tokens.cached();
   const system = readFileSync(join(HERE, 'browser-system.txt'), 'utf8');
 
   for (const chars of sizes) {
