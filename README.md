@@ -73,14 +73,20 @@ Morse를 OpenAI 규격으로 열어 다른 도구(CPA 등)에 붙입니다. 요�
 모델이 부른 도구는 서버가 대신 실행합니다. 호출자에게는 답변 텍스트만 보입니다.
 
 ```bash
-PORT=8787 MORSE_BRIDGE_KEY=<키> TM_REFRESH_CMD=./refresh-jwt.aside.sh bun serve.mjs
+PORT=8787 HOST=0.0.0.0 MORSE_BRIDGE_KEY=<키> TM_REFRESH_CMD=./refresh-jwt.aside.sh bun serve.mjs
 ```
+
+- `HOST` 기본값은 `127.0.0.1`입니다. 루프백이 아닌 주소에 바인드하면서 `MORSE_BRIDGE_KEY`가 없으면 기동을 거부합니다(키가 없으면 인증도 없음).
+- `MORSE_BRIDGE_KEY`를 두면 `Authorization: Bearer <키>`가 맞아야 합니다.
+- `GET /v1/models`는 Morse 목록을 그대로 넘깁니다. 모델 ID는 목록 값을 씁니다.
+- `GET /healthz`는 인증 없이 200입니다.
+- `MORSE_DEFAULT_MODEL`은 모델 인자가 없을 때 쓸 모델, `MORSE_TIMEOUT_MS`는 요청 하나의 전체 제한(기본 600초)입니다.
+- 스트림은 기다리는 동안 5초마다 `: keepalive` 주석을 보내고, 연결이 유휴로 끊기지 않게 합니다.
+- `tools`를 보내면 그 정의를 씁니다. 이 서버가 아는 Morse 도구는 서버가 실행하고, 모르는 이름이 나오면 그 라운드를 `tool_calls`와 `finish_reason: tool_calls`로 호출자에게 넘깁니다.
+- 스트리밍과 비스트리밍 모두 모든 라운드의 텍스트를 이어 붙여 같은 결과를 냅니다.
 
 - `GET /v1/models`는 Morse 목록을 그대로 넘깁니다. 모델 ID는 목록 값을 씁니다.
 - `GET /healthz`는 인증 없이 200입니다.
-- `MORSE_BRIDGE_KEY`를 두면 `Authorization: Bearer <키>`가 맞아야 하고, 없으면 인증 없이 받습니다.
-- `MORSE_DEFAULT_MODEL`로 모델 인자가 없을 때 쓸 모델을 바꿉니다.
-- `tools`를 보내면 그 정의를 쓰되, 실행은 이 서버가 아는 Morse 도구만 합니다. 모르는 이름은 오류 문구가 도구 결과로 돌아갑니다.
 
 ## 테스트
 
@@ -92,7 +98,7 @@ bun test
 
 - 응답 스트림 조립: 청크 경계, CRLF, 닫히지 않은 마지막 이벤트, 도구 호출 조각, 잘못된 이벤트, 오류 이벤트
 - 도구 반복: 최종 답 반환, 도구 호출마다 도구 메시지, 마지막 요청에서 도구 미실행, 빈 답 실패, 비문자열 출력 변환, 덤프 권한(0700/0600)
-- 서버: 인증, 모델 전달, 메시지 조립, 도구 호출 실행, 스트림 청크와 종료, 업스트림·스트림 오류 처리
+- 서버: 인증, 모델 전달, 메시지 조립, 도구 호출 실행, 모르는 도구 되돌려주기, 빈 답·상한 초과·업스트림·스트림 오류 처리
 - 토큰 갱신: JWT 만료 판정, 갱신 출력 파싱, 동시 요청 합치기, 실패 후 재시도
 - 번들 다운로드: 로컬 서버로 누락 파일 받기, 이미 맞는 파일 건너뛰기, 손상 파일 교체, 해시 불일치·HTTP 오류 때 파일 미생성
 

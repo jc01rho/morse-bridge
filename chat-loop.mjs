@@ -13,9 +13,9 @@ export function makeDumper(dir) {
 
 // Sends requests until the model answers without tool calls. The last allowed request must be
 // the final answer: its tool calls are not run because there would be no request to use them.
-export async function runChat({ messages, send, runTool, maxRequests = 8, log = () => {} }) {
+export async function runChat({ messages, send, runTool, maxRequests = 8, log = () => {}, onDelta }) {
   for (let n = 1; n <= maxRequests; n++) {
-    const r = await send(n, messages);
+    const r = await send(n, messages, onDelta);
     log(`[request ${n}] funding=${r.funding} finish=${r.finish ?? '-'} tool_calls=${r.calls.map((c) => c.function.name).join(',') || '-'}`);
     if (r.calls.length === 0) {
       if (!r.content) throw new Error(`empty reply (finish_reason=${r.finish ?? 'none'})`);

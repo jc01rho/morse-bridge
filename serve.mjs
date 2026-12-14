@@ -5,34 +5,52 @@
 // requests as the browser app, runs the model's tool calls here, and answers in
 // OpenAI shape (streamed or not).
 //
-// Env: PORT (default 8787), HOST (default 0.0.0.0), MORSE_BRIDGE_KEY (when set,
-//      callers must send it as a bearer), MORSE_DEFAULT_MODEL, plus the token
-//      settings of token.mjs (TM_TOKEN or TM_REFRESH_CMD).
+// Env: PORT (8787), HOST (127.0.0.1), MORSE_BRIDGE_KEY (required off loopback),
+//      MORSE_DEFAULT_MODEL, MORSE_TIMEOUT_MS, plus token.mjs settings
+//      (TM_TOKEN or TM_REFRESH_CMD).
 import './globs.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
-import { toolOutputText } from './chat-loop.mjs';
+import { runChat, toolOutputText } from './chat-loop.mjs';
 import { readChatStream } from './sse.mjs';
 import { makeTokens, runRefreshCommand } from './token.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ASSETS = join(HERE, 'tm', 'assets');
 const MAX_REQUESTS = 8;
+const KEEPALIVE_MS = 5_000;
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash-1017';
 
 export function authOk(header, key) {
   if (!key) return true;
-  return header === `Bearer ${key}`;
+  if (!header) return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(`Bearer ${key}`);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+
+export class UnknownTool extends Error {
+  constructor(calls) {
+    super('tool_calls');
+    this.calls = calls;
+  }
+}
+
+const textOf = (content) =>
+  typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? content.map((p) => (typeof p === 'string' ? p : p?.text ?? '')).join('')
+      : '';
 
 // The browser system prompt and tool set are the defaults; a caller that sends
 // its own tools gets those instead, but the system prompt stays so the model
 // behaves as it does in the app.
 export function buildMessages(messages, system) {
-  const given = (messages ?? []).filter((m) => m?.role !== 'system');
-  const callerSystem = (messages ?? []).filter((m) => m?.role === 'system').map((m) => m.content).join('\n\n');
+  const given = messages.filter((m) => m?.role !== 'system');
+  const callerSystem = messages.filter((m) => m?.role === 'system').map((m) => textOf(m.content)).join('\n\n');
   return [{ role: 'system', content: callerSystem ? `${system}\n\n${callerSystem}` : system }, ...given];
 }
 
@@ -56,13 +74,13 @@ export function chunk(id, model, created, delta, finish = null, usage) {
   return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
-export function completion(id, model, created, content, usage) {
+export function completion(id, model, created, message, finish, usage) {
   return {
     id,
     object: 'chat.completion',
     created,
     model,
-    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason: finish }],
     usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }
@@ -73,25 +91,39 @@ const fail = (status, message, type = 'upstream_error') =>
     headers: { 'content-type': 'application/json' },
   });
 
-export function makeHandler({ api, system, browserTools, runTool, defaultModel = DEFAULT_MODEL, key, now = Date.now }) {
-  const send = (model, messages, tools, onDelta) =>
-    api('/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Surface': 'chat', 'X-Turn-Id': crypto.randomUUID() },
-      body: morseBody(model, messages, tools),
-    }).then(async (res) => {
-      if (!res.ok) throw Object.assign(new Error(await res.text()), { status: res.status });
-      return readChatStream(res.body, { onDelta });
-    });
+const sumUsage = (a, b) => {
+  if (!b) return a;
+  const out = { ...a };
+  for (const k of ['prompt_tokens', 'completion_tokens', 'total_tokens']) out[k] = (out[k] ?? 0) + (b[k] ?? 0);
+  return out;
+};
 
+export function makeHandler({
+  api,
+  system,
+  browserTools,
+  runTool,
+  defaultModel = DEFAULT_MODEL,
+  key,
+  now = Date.now,
+  timeoutMs = 600_000,
+  keepaliveMs = KEEPALIVE_MS,
+}) {
   return async function handler(req) {
     const url = new URL(req.url);
     if (req.method === 'GET' && url.pathname === '/healthz') return new Response('ok');
     if (!authOk(req.headers.get('authorization'), key)) return fail(401, 'bad or missing bearer', 'auth_error');
 
     if (req.method === 'GET' && url.pathname === '/v1/models') {
-      const res = await api('/v1/models', { method: 'GET' });
-      return new Response(res.body, { status: res.status, headers: { 'content-type': 'application/json' } });
+      try {
+        const res = await api('/v1/models', { method: 'GET', signal: req.signal });
+        return new Response(res.body, {
+          status: res.status,
+          headers: { 'content-type': res.headers.get('content-type') ?? 'application/json' },
+        });
+      } catch (e) {
+        return fail(502, e.message ?? String(e));
+      }
     }
     if (req.method !== 'POST' || url.pathname !== '/v1/chat/completions') return fail(404, 'not found', 'not_found');
 
@@ -101,50 +133,106 @@ export function makeHandler({ api, system, browserTools, runTool, defaultModel =
     } catch {
       return fail(400, 'body is not JSON', 'invalid_request_error');
     }
+    if (!body || typeof body !== 'object' || !Array.isArray(body.messages)) {
+      return fail(400, 'messages must be an array', 'invalid_request_error');
+    }
+
     const model = body.model ?? defaultModel;
-    const tools = body.tools?.length ? body.tools : browserTools;
-    const messages = buildMessages(body.messages, system);
+    const known = new Set(browserTools.map((t) => t.function.name));
+    const callerTools = Array.isArray(body.tools) && body.tools.length ? body.tools : null;
+    const tools = callerTools ?? browserTools;
+    const messages = buildMessages(body.messages, typeof system === 'function' ? system() : system);
     const id = `chatcmpl-${crypto.randomUUID()}`;
     const created = Math.floor(now() / 1000);
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)]);
+    const usage = {};
+    let last = null;
 
-    // Run the model's tool calls here: the caller only sees the answer text.
-    const run = async (onDelta) => {
-      for (let n = 1; n <= MAX_REQUESTS; n++) {
-        const r = await send(model, messages, tools, onDelta);
-        if (r.calls.length === 0) return { content: r.content, usage: r.usage };
-        if (n === MAX_REQUESTS) return { content: r.content, usage: r.usage };
-        messages.push({ role: 'assistant', content: r.content || null, tool_calls: r.calls });
-        for (const call of r.calls) {
-          const out = toolOutputText(await runTool(call));
-          messages.push({ role: 'tool', tool_call_id: call.id, content: out });
-        }
+    const send = async (_n, msgs, onDelta) => {
+      const res = await api('/v1/chat/completions', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json', 'X-Surface': 'chat', 'X-Turn-Id': crypto.randomUUID() },
+        body: morseBody(model, msgs, tools),
+      });
+      if (!res.ok) {
+        const detail = await res.text();
+        const type = res.status === 401 || res.status === 403 ? 'upstream_auth' : 'upstream_error';
+        throw Object.assign(new Error(detail.slice(0, 500)), { status: res.status === 401 ? 502 : res.status, type });
       }
-      return { content: '', usage: null };
+      const r = await readChatStream(res.body, { onDelta });
+      usage.total = sumUsage(usage.total, r.usage);
+      last = r;
+      return r;
     };
+
+    const exec = async (call) => {
+      if (callerTools && !known.has(call.function.name)) throw new UnknownTool(last.calls);
+      return toolOutputText(await runTool(call, signal));
+    };
+
+    const run = (onDelta) =>
+      runChat({ messages, send, runTool: exec, maxRequests: MAX_REQUESTS, onDelta }).then(
+        (content) => ({ content, usage: usage.total }),
+        (e) => {
+          if (e instanceof UnknownTool) return { calls: e.calls, content: last?.content ?? '', usage: usage.total };
+          throw e;
+        },
+      );
+
+    const finish = (r) => (r.calls ? { message: { content: r.content || null, tool_calls: r.calls }, finish: 'tool_calls' } : { message: { content: r.content }, finish: 'stop' });
 
     if (!body.stream) {
       try {
-        const { content, usage } = await run();
-        return Response.json(completion(id, model, created, content, usage));
+        const r = await run();
+        const f = finish(r);
+        return Response.json(completion(id, model, created, f.message, f.finish, r.usage));
       } catch (e) {
-        return fail(e.status ?? 502, e.message ?? String(e));
+        return fail(e.status ?? 502, e.message ?? String(e), e.type);
       }
     }
 
     const enc = new TextEncoder();
+    let closed = false;
+    let timer;
     const stream = new ReadableStream({
       async start(controller) {
-        const write = (s) => controller.enqueue(enc.encode(s));
+        const write = (s) => {
+          if (closed) return;
+          try {
+            controller.enqueue(enc.encode(s));
+          } catch {
+            closed = true;
+          }
+        };
+        timer = setInterval(() => write(': keepalive\n\n'), keepaliveMs);
         try {
           write(chunk(id, model, created, { role: 'assistant', content: '' }));
-          const { usage } = await run((text) => write(chunk(id, model, created, { content: text })));
-          write(chunk(id, model, created, {}, 'stop', usage));
+          const r = await run((text) => write(chunk(id, model, created, { content: text })));
+          if (r.calls) {
+            r.calls.forEach((c, index) =>
+              write(chunk(id, model, created, { tool_calls: [{ index, id: c.id, type: 'function', function: c.function }] })),
+            );
+            write(chunk(id, model, created, {}, 'tool_calls', r.usage));
+          } else {
+            write(chunk(id, model, created, {}, 'stop', r.usage));
+          }
           write('data: [DONE]\n\n');
         } catch (e) {
-          write(`data: ${JSON.stringify({ error: { message: e.message ?? String(e), type: 'upstream_error' } })}\n\n`);
+          write(`data: ${JSON.stringify({ error: { message: e.message ?? String(e), type: e.type ?? 'upstream_error' } })}\n\n`);
           write('data: [DONE]\n\n');
         }
-        controller.close();
+        clearInterval(timer);
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {}
+        }
+      },
+      cancel() {
+        closed = true;
+        clearInterval(timer);
       },
     });
     return new Response(stream, {
@@ -154,9 +242,15 @@ export function makeHandler({ api, system, browserTools, runTool, defaultModel =
 }
 
 if (import.meta.main) {
+  const host = process.env.HOST ?? '127.0.0.1';
+  const key = process.env.MORSE_BRIDGE_KEY;
   const refreshCmd = process.env.TM_REFRESH_CMD;
   if (!process.env.TM_TOKEN && !refreshCmd) {
     console.error('set TM_TOKEN or TM_REFRESH_CMD (see token.mjs)');
+    process.exit(2);
+  }
+  if (!key && host !== '127.0.0.1' && host !== 'localhost') {
+    console.error(`MORSE_BRIDGE_KEY is required when binding ${host}`);
     process.exit(2);
   }
   const problems = await verifyAssets(ASSETS, JSON.parse(readFileSync(join(HERE, 'assets.json'), 'utf8')));
@@ -196,26 +290,28 @@ if (import.meta.main) {
   toolsMod.f();
   const registry = toolsMod.r;
   const db = { inMemory: false, getSetting: async (k) => (k === 'webSearch' ? true : undefined) };
-  const runTool = async (call) => {
+  const runTool = async (call, signal) => {
     const t = registry.get(call.function.name);
     if (!t) return `Unknown tool ${call.function.name}`;
     try {
       const parsed = t.parse(JSON.parse(call.function.arguments || '{}'));
       if (!parsed.success) return `Invalid arguments: ${parsed.error?.message ?? 'parse failed'}`;
-      return (await parsed.run({ signal: AbortSignal.timeout(60_000), sent: new Set(), db })).output;
+      return (await parsed.run({ signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]), sent: new Set(), db })).output;
     } catch (e) {
       return `Error: ${e?.message ?? String(e)}`;
     }
   };
 
+  const template = readFileSync(join(HERE, 'browser-system.txt'), 'utf8');
   const handler = makeHandler({
     api,
-    system: readFileSync(join(HERE, 'browser-system.txt'), 'utf8').replace('{{TODAY}}', new Date().toDateString()),
+    system: () => template.replace('{{TODAY}}', new Date().toDateString()),
     browserTools: JSON.parse(readFileSync(join(HERE, 'browser-tools.json'), 'utf8')),
     runTool,
     defaultModel: process.env.MORSE_DEFAULT_MODEL ?? DEFAULT_MODEL,
-    key: process.env.MORSE_BRIDGE_KEY,
+    key,
+    timeoutMs: num('MORSE_TIMEOUT_MS') ?? 600_000,
   });
-  const server = Bun.serve({ port: Number(process.env.PORT) || 8787, hostname: process.env.HOST || '0.0.0.0', fetch: handler });
+  const server = Bun.serve({ port: Number(process.env.PORT) || 8787, hostname: host, idleTimeout: 0, fetch: handler });
   console.error(`listening on ${server.hostname}:${server.port}`);
 }
