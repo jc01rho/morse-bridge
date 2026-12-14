@@ -3,7 +3,8 @@
 // client-side tool loop, running the app's own tool code (tools-*.js) for tool calls.
 //
 // Usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]
-// Env:   DUMP_DIR=<dir>         writes each request body as req-<n>.json (for comparing with the browser)
+// Env:   TM_REFRESH_CMD=<cmd>   renews the JWT when it expires instead of stopping (see token.mjs)
+//        DUMP_DIR=<dir>         writes each request body as req-<n>.json (for comparing with the browser)
 //        MORSE_TIMEOUT_MS=<ms>  deadline for one completion request (default 300000)
 // Needs the bundle files from `bun fetch-assets.mjs` in ./tm/assets; they are re-verified at start.
 import './globs.mjs';
@@ -13,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
 import { makeDumper, runChat } from './chat-loop.mjs';
 import { readChatStream } from './sse.mjs';
+import { makeTokens, runRefreshCommand } from './token.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ASSETS = join(HERE, 'tm', 'assets');
@@ -21,8 +23,10 @@ const REQUEST_TIMEOUT_MS = Number(process.env.MORSE_TIMEOUT_MS) || 300_000;
 
 const prompt = process.argv[2];
 const model = process.argv[3] ?? 'deepseek-v4.1-flash-1017';
-if (!prompt || !process.env.TM_TOKEN) {
+const refreshCmd = process.env.TM_REFRESH_CMD;
+if (!prompt || (!process.env.TM_TOKEN && !refreshCmd)) {
   console.error('usage: TM_TOKEN=<jwt> bun morse-chat.mjs "<prompt>" [model]');
+  console.error('   or: TM_REFRESH_CMD="./refresh-jwt.aside.sh" bun morse-chat.mjs "<prompt>" [model]');
   process.exit(2);
 }
 
@@ -46,16 +50,24 @@ globalThis.fetch = (input, init) => {
 
 const tp = await load('proxy-transport-BxSey9Z7.js');
 tp.n();
+const num = (name) => (process.env[name] ? Number(process.env[name]) : undefined);
+const tokens = makeTokens({
+  initial: process.env.TM_TOKEN,
+  refresh: refreshCmd ? () => runRefreshCommand(refreshCmd, num('TM_REFRESH_TIMEOUT_MS')) : null,
+  skewMs: num('TM_REFRESH_SKEW_MS'),
+  cooldownMs: num('TM_REFRESH_COOLDOWN_MS'),
+});
 const api = tp.t(
-  { get: async () => process.env.TM_TOKEN, refresh: async () => null, stepUp: async () => null },
+  { get: tokens.cached, refresh: tokens.fresh, stepUp: async () => null },
   'https://backend.trymorse.ai',
   { environment: 'prod' },
 );
+await tokens.cached();
 
 // Tool lookups (photon, MET Norway, ...) go through the signed-in session, as in the browser.
 const client = await load('client-D_nQSkyS.js');
 client.Xl();
-client.Ql({ ended: false, user: { kind: 'user', id: 'me' }, request: (p, init) => api(p, init), onEnd() {}, peek: () => process.env.TM_TOKEN });
+client.Ql({ ended: false, user: { kind: 'user', id: 'me' }, request: (p, init) => api(p, init), onEnd() {}, peek: tokens.peek });
 const toolsMod = await load('tools-BEQBdyLL.js');
 toolsMod.f();
 const registry = toolsMod.r;
