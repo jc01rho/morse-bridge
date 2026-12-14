@@ -17,6 +17,8 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
 | `assets.json` | 필요한 번들 파일 415개의 이름과 sha256 |
 | `fetch-assets.mjs` | `assets.json`의 파일을 trymorse.ai에서 받아 해시를 확인하고 `tm/assets/`에 둡니다 |
 | `get-jwt.aside.js` | trymorse.ai에 로그인된 Aside 브라우저 프로필에서 15분짜리 JWT를 꺼냅니다 |
+| `refresh-jwt.aside.sh` | get-jwt.aside.js를 Aside REPL에 넘겨 JWT를 받아 출력합니다(자동 갱신용) |
+| `token.mjs` | JWT를 들고 있으면서 만료 전에 갱신하고, 401이 오면 한 번 다시 보냅니다 |
 | `context-probe.mjs` | 크기별 입력을 보내 모델이 받는 최대 입력(prompt_tokens)과 거절 사유를 한 줄씩 출력합니다 |
 
 번들(`tm/`)과 토큰은 저장소에 넣지 않습니다(`.gitignore`).
@@ -39,6 +41,20 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
      bun morse-chat.mjs "지금 서울 마포구 상암동의 현재 날씨와 기온을 알려줘."
    ```
 
+   JWT는 15분이면 끝나므로, 길게 돌릴 때는 갱신 명령을 붙입니다. 이럴 때는 `TM_TOKEN`을 주지 않고 `TM_REFRESH_CMD`만 주면 되고,
+   서버가 401을 돌려줄 때도 스스로 갱신해 한 번 다시 보냅니다.
+
+   ```bash
+   ASIDE_HOST=<Aside 장비> ASIDE_REPL='aside repl --profile <프로필ID>' \
+     TM_REFRESH_CMD=./refresh-jwt.aside.sh \
+     bun morse-chat.mjs "지금 서울 마포구 상암동의 현재 날씨와 기온을 알려줘."
+   ```
+
+   `refresh-jwt.aside.sh`는 `get-jwt.aside.js`를 Aside REPL에 넘겨 JWT를 받아 출력합니다.
+   프로필에 챗 탭이 없으면 스스로 열고, 로그인되지 않았으면 실패합니다.
+   윈도우처럼 Aside가 `aside` 명령으로 안 잡히면 `ASIDE_REPL`에 aside.exe 전체 명령을 쓰고,
+   같은 이유로 `ASIDE_HOST`를 쓰지 않고 그 장비에서 직접 돌리거나 ssh 래퍼로 감쌉니다(예는 `refresh-jwt.aside.sh` 안에 있습니다).
+
    모델 기본값은 `deepseek-v4.1-flash-1017`이고, 두 번째 인자로 바꿉니다.
    쓸 수 있는 ID는 `/v1/models`가 돌려주는 값 그대로입니다. 비검열 계열은 이름에 `abliterated`·`uncensored`가 붙는데,
    목록의 ID와 표기가 다르므로 목록에서 고릅니다(예: `abliterated-model-large-flash`). 없는 ID를 주면 `model_not_found (HTTP 404)`입니다.
@@ -56,6 +72,7 @@ bun test
 
 - 응답 스트림 조립: 청크 경계, CRLF, 닫히지 않은 마지막 이벤트, 도구 호출 조각, 잘못된 이벤트, 오류 이벤트
 - 도구 반복: 최종 답 반환, 도구 호출마다 도구 메시지, 마지막 요청에서 도구 미실행, 빈 답 실패, 비문자열 출력 변환, 덤프 권한(0700/0600)
+- 토큰 갱신: JWT 만료 판정, 갱신 출력 파싱, 동시 요청 합치기, 실패 후 재시도
 - 번들 다운로드: 로컬 서버로 누락 파일 받기, 이미 맞는 파일 건너뛰기, 손상 파일 교체, 해시 불일치·HTTP 오류 때 파일 미생성
 
 ## 브라우저와 같은지 확인한 범위
@@ -75,4 +92,5 @@ bun test
 - Morse가 웹앱을 다시 배포하면 번들 파일 이름이 바뀝니다. 이 클라이언트는 `assets.json`의 옛 파일과 그 안의 내부 export 이름(`client`의 `Xl`·`Ql`, `tools`의 `f`·`r`)에 묶여 있습니다. 서버가 옛 번들의 요청을 거절하거나 CDN에서 옛 파일이 사라지면 번들을 새로 잡아 이 이름들을 다시 찾아야 합니다.
 - Free 계정은 하루 15건까지이고 00:00 UTC에 초기화됩니다. 넘으면 `daily_limit_reached (HTTP 429)`로 멈춥니다. 브라우저 채팅과 같은 계정 한도를 씁니다.
 - Free 플랜에 포함된 모델은 크레딧 없이 응답합니다(`x-funding: included`). `-tee` 모델처럼 크레딧이 필요한 모델은 잔액이 없으면 `insufficient_balance`로 거절됩니다.
+- 상주 서버처럼 길게 돌릴 때는 `TM_REFRESH_CMD`로 갱신을 붙입니다. 갱신 실패는 그 요청의 실패로 드러나며, 조용히 샌 토큰은 다음 번에 다시 시도합니다.
 - 챗 화면을 프로그램으로 쓰는 것은 Morse 약관상 계정 제재 사유가 될 수 있습니다.

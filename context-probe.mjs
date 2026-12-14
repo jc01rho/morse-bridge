@@ -10,12 +10,14 @@
 //   model   chat-completions model id (default: deepseek-ai/deepseek-v4.1-flash-uncensored)
 //   sizes   comma-separated user-text character counts, e.g. 4000,1000000,4500000
 // Env: MORSE_TIMEOUT_MS=<ms>  deadline for one probe (default 600000)
+//      TM_REFRESH_CMD=<cmd>  renews the JWT when it expires instead of stopping (see token.mjs)
 import './globs.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyAssets } from './assets.mjs';
 import { readChatStream } from './sse.mjs';
+import { makeTokens, runRefreshCommand } from './token.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ASSETS = join(HERE, 'tm', 'assets');
@@ -60,7 +62,8 @@ async function main() {
       process.exit(2);
     }
   }
-  if (!process.env.TM_TOKEN) {
+  const refreshCmd = process.env.TM_REFRESH_CMD;
+  if (!process.env.TM_TOKEN && !refreshCmd) {
     console.error('usage: TM_TOKEN=<jwt> bun context-probe.mjs [model] [sizes e.g. 4000,1000000]');
     process.exit(2);
   }
@@ -81,8 +84,12 @@ async function main() {
 
   const tp = await import(pathToFileURL(join(ASSETS, 'proxy-transport-BxSey9Z7.js')).href);
   tp.n();
+  const tokens = makeTokens({
+    initial: process.env.TM_TOKEN,
+    refresh: refreshCmd ? () => runRefreshCommand(refreshCmd) : null,
+  });
   const api = tp.t(
-    { get: async () => process.env.TM_TOKEN, refresh: async () => null, stepUp: async () => null },
+    { get: tokens.cached, refresh: tokens.fresh, stepUp: async () => null },
     'https://backend.trymorse.ai',
     { environment: 'prod' },
   );
