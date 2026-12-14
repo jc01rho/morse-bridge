@@ -40,6 +40,8 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
    ```
 
    모델 기본값은 `deepseek-v4.1-flash-1017`이고, 두 번째 인자로 바꿉니다.
+   쓸 수 있는 ID는 `/v1/models`가 돌려주는 값 그대로입니다. 비검열 계열은 이름에 `abliterated`·`uncensored`가 붙는데,
+   목록의 ID와 표기가 다르므로 목록에서 고릅니다(예: `abliterated-model-large-flash`). 없는 ID를 주면 `model_not_found (HTTP 404)`입니다.
    진행 상황(요청 번호, `x-funding`, 도구 호출)은 stderr로, 최종 답은 stdout으로 나옵니다.
    `DUMP_DIR=<디렉터리>`를 주면 요청마다 평문 본문을 `req-<n>.json`으로 저장합니다(파일 권한 0600).
    `MORSE_TIMEOUT_MS`로 요청 한 건의 제한 시간을 바꿉니다(기본 5분).
@@ -65,6 +67,8 @@ bun test
   특히 이 클라이언트에는 브라우저의 기기 내 채팅 저장소, 첨부 파일, 화면 표시(아티팩트) 경로가 없어서
   `search_chats`, `run_python`이 만드는 파일·그림, `publish_page`, `show_widget` 같은 도구는 브라우저와 같게 동작한다고 볼 수 없습니다.
   모델이 이런 도구를 부르면 오류 문구가 도구 결과로 전달됩니다.
+- 비검열 모델(`abliterated-model-large-flash`)로도 브라우저 없이 같은 질문을 끝까지 돌려 확인했습니다.
+  봉인 요청, `get_weather` 도구 호출과 결과 반환, 최종 답까지 브라우저와 같은 경로로 지나갔습니다.
 
 ## 알아 둘 점
 
