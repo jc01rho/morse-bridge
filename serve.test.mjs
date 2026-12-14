@@ -146,6 +146,24 @@ describe('handler', () => {
     expect(parsed.at(-1).choices[0].finish_reason).toBe('stop');
   });
 
+  test('keeps the same text in both modes when a tool round has a lead-in', async () => {
+    const lead = () =>
+      new Response(
+      sse({ choices: [{ delta: { content: '확인할게요. ' } }] }) +
+        sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }] }, finish_reason: null }] }) +
+        sse({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }) +
+        'data: [DONE]\n\n',
+    );
+    const plain = await (await handlerWith([lead(), reply('6C')]).handler(post({ messages: [{ role: 'user', content: 'w' }] }))).json();
+    const streamed = (await events(await handlerWith([lead(), reply('6C')]).handler(post({ stream: true, messages: [{ role: 'user', content: 'w' }] }))))
+      .slice(0, -1)
+      .map((e) => JSON.parse(e))
+      .map((p) => p.choices[0].delta.content ?? '')
+      .join('');
+    expect(plain.choices[0].message.content).toBe('확인할게요. 6C');
+    expect(streamed).toBe(plain.choices[0].message.content);
+  });
+
   test('hands caller tools it cannot run back as tool_calls', async () => {
     const { handler } = handlerWith([toolCall('their_tool', '{"a":1}', 'c9'), reply('unused')], {
       browserTools: [{ type: 'function', function: { name: 'get_weather' } }],

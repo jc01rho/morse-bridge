@@ -146,6 +146,7 @@ export function makeHandler({
     const created = Math.floor(now() / 1000);
     const signal = AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)]);
     const usage = {};
+    const texts = [];
     let last = null;
 
     const send = async (_n, msgs, onDelta) => {
@@ -161,6 +162,7 @@ export function makeHandler({
         throw Object.assign(new Error(detail.slice(0, 500)), { status: res.status === 401 ? 502 : res.status, type });
       }
       const r = await readChatStream(res.body, { onDelta });
+      texts.push(r.content);
       usage.total = sumUsage(usage.total, r.usage);
       last = r;
       return r;
@@ -173,9 +175,9 @@ export function makeHandler({
 
     const run = (onDelta) =>
       runChat({ messages, send, runTool: exec, maxRequests: MAX_REQUESTS, onDelta }).then(
-        (content) => ({ content, usage: usage.total }),
+        () => ({ content: texts.join(''), usage: usage.total }),
         (e) => {
-          if (e instanceof UnknownTool) return { calls: e.calls, content: last?.content ?? '', usage: usage.total };
+          if (e instanceof UnknownTool) return { calls: e.calls, content: texts.join(''), usage: usage.total };
           throw e;
         },
       );
