@@ -19,6 +19,7 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
 | `get-jwt.aside.js` | trymorse.ai에 로그인된 Aside 브라우저 프로필에서 15분짜리 JWT를 꺼냅니다 |
 | `refresh-jwt.aside.sh` | get-jwt.aside.js를 Aside REPL에 넘겨 JWT를 받아 출력합니다(자동 갱신용) |
 | `token.mjs` | JWT를 들고 있으면서 만료 전에 갱신하고, 401이 오면 한 번 다시 보냅니다 |
+| `serve.mjs` | 같은 경로를 OpenAI 규격(`POST /v1/chat/completions`, `GET /v1/models`)으로 열어 주는 서버입니다 |
 | `context-probe.mjs` | 크기별 입력을 보내 모델이 받는 최대 입력(prompt_tokens)과 거절 사유를 한 줄씩 출력합니다 |
 
 번들(`tm/`)과 토큰은 저장소에 넣지 않습니다(`.gitignore`).
@@ -66,6 +67,21 @@ trymorse.ai 챗 화면(`trymorse.ai/chat`)이 보내는 요청을 Bun에서 그�
    `DUMP_DIR=<디렉터리>`를 주면 요청마다 평문 본문을 `req-<n>.json`으로 저장합니다(파일 권한 0600).
    `MORSE_TIMEOUT_MS`로 요청 한 건의 제한 시간을 바꿉니다(기본 5분).
 
+## 서버로 쓰기
+
+Morse를 OpenAI 규격으로 열어 다른 도구(CPA 등)에 붙입니다. 요청은 브라우저와 같은 봉인 경로로 나가고,
+모델이 부른 도구는 서버가 대신 실행합니다. 호출자에게는 답변 텍스트만 보입니다.
+
+```bash
+PORT=8787 MORSE_BRIDGE_KEY=<키> TM_REFRESH_CMD=./refresh-jwt.aside.sh bun serve.mjs
+```
+
+- `GET /v1/models`는 Morse 목록을 그대로 넘깁니다. 모델 ID는 목록 값을 씁니다.
+- `GET /healthz`는 인증 없이 200입니다.
+- `MORSE_BRIDGE_KEY`를 두면 `Authorization: Bearer <키>`가 맞아야 하고, 없으면 인증 없이 받습니다.
+- `MORSE_DEFAULT_MODEL`로 모델 인자가 없을 때 쓸 모델을 바꿉니다.
+- `tools`를 보내면 그 정의를 쓰되, 실행은 이 서버가 아는 Morse 도구만 합니다. 모르는 이름은 오류 문구가 도구 결과로 돌아갑니다.
+
 ## 테스트
 
 ```bash
@@ -76,6 +92,7 @@ bun test
 
 - 응답 스트림 조립: 청크 경계, CRLF, 닫히지 않은 마지막 이벤트, 도구 호출 조각, 잘못된 이벤트, 오류 이벤트
 - 도구 반복: 최종 답 반환, 도구 호출마다 도구 메시지, 마지막 요청에서 도구 미실행, 빈 답 실패, 비문자열 출력 변환, 덤프 권한(0700/0600)
+- 서버: 인증, 모델 전달, 메시지 조립, 도구 호출 실행, 스트림 청크와 종료, 업스트림·스트림 오류 처리
 - 토큰 갱신: JWT 만료 판정, 갱신 출력 파싱, 동시 요청 합치기, 실패 후 재시도
 - 번들 다운로드: 로컬 서버로 누락 파일 받기, 이미 맞는 파일 건너뛰기, 손상 파일 교체, 해시 불일치·HTTP 오류 때 파일 미생성
 

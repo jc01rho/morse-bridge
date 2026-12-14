@@ -1,4 +1,4 @@
-export async function readChatStream(body) {
+export async function readChatStream(body, { onDelta } = {}) {
   const dec = new TextDecoder();
   let buf = '';
   let content = '';
@@ -23,7 +23,10 @@ export async function readChatStream(body) {
       if (choice?.finish_reason) finish = choice.finish_reason;
       const delta = choice?.delta;
       if (!delta) continue;
-      if (delta.content) content += delta.content;
+      if (delta.content) {
+        content += delta.content;
+        onDelta?.(delta.content);
+      }
       for (const tc of delta.tool_calls ?? []) {
         const call = (calls[tc.index] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
         if (tc.id) call.id = tc.id;
